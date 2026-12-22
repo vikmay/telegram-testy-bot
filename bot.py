@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -18,7 +19,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
+
 from services.stats_service import StatsService
+
+logger = logging.getLogger(__name__)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -115,8 +123,26 @@ class JsonStore:
 
     def save(self, data):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.path.parent,
+                delete=False,
+                suffix=".tmp",
+            ) as handle:
+                tmp_path = Path(handle.name)
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+            os.replace(tmp_path, self.path)
+        except Exception:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
 
 
 class ResultsStore:
@@ -207,11 +233,17 @@ class ResultsStore:
                 for topic_id, correct_score, total_questions in cursor.fetchall()
             }
 
-    def user_results(self, user_id: int) -> List[Tuple[int, int, str, int, int, str, str, str]]:
+    def user_results(self, user_id: int) -> List[Tuple[int, int, str, int, int, str, str, str, int]]:
         with self._connect() as conn:
             cursor = conn.execute(
-                "SELECT id, user_id, full_name, score, attempts, topic_id, topic_name, created_at FROM test_results WHERE user_id = ? ORDER BY id DESC",
-                (user_id,),
+                """
+                SELECT id, user_id, full_name, score, attempts, topic_id, topic_name, created_at,
+                       COALESCE(questions_count, ?)
+                FROM test_results
+                WHERE user_id = ?
+                ORDER BY id DESC
+                """,
+                (DEFAULT_TEST_LENGTH, user_id),
             )
             return cursor.fetchall()
 
@@ -243,7 +275,13 @@ class ResultsStore:
     def list_results(self):
         with self._connect() as conn:
             cursor = conn.execute(
-                "SELECT id, user_id, full_name, score, attempts, topic_id, topic_name, created_at FROM test_results ORDER BY id DESC"
+                """
+                SELECT id, user_id, full_name, score, attempts, topic_id, topic_name, created_at,
+                       COALESCE(questions_count, ?)
+                FROM test_results
+                ORDER BY id DESC
+                """,
+                (DEFAULT_TEST_LENGTH,),
             )
             return cursor.fetchall()
 
@@ -541,14 +579,14 @@ class SessionStore:
                 """
                 INSERT INTO student_sessions (
                     user_id, chat_id, current_test, current_index, current_question_id, current_question_message_id,
-                    pending_multi_answers, matching_pairs, matching_selected_left, current_test_topic_id, current_test_score, current_test_started_at,
+                    pending_multi_answers, matching_pairs, matching_selected_left, shuffled_options, shuffled_matching_left, shuffled_matching_right, current_test_topic_id, current_test_score, current_test_started_at,
                     current_test_duration_seconds, selected_topic_ids, topic_stats, awaiting_name, awaiting_question,
                     awaiting_docx_import, awaiting_docx_topic_id, awaiting_topic_action, topic_action_mode,
                     topic_action_source, awaiting_delete_action, delete_action_mode, delete_action_source,
                     admin_edit_target_user_id, awaiting_admin_edit_last_name, awaiting_admin_edit_first_name, updated_at
                 ) VALUES (
                     :user_id, :chat_id, :current_test, :current_index, :current_question_id, :current_question_message_id,
-                    :pending_multi_answers, :matching_pairs, :matching_selected_left, :current_test_topic_id, :current_test_score, :current_test_started_at,
+                    :pending_multi_answers, :matching_pairs, :matching_selected_left, :shuffled_options, :shuffled_matching_left, :shuffled_matching_right, :current_test_topic_id, :current_test_score, :current_test_started_at,
                     :current_test_duration_seconds, :selected_topic_ids, :topic_stats, :awaiting_name, :awaiting_question,
                     :awaiting_docx_import, :awaiting_docx_topic_id, :awaiting_topic_action, :topic_action_mode,
                     :topic_action_source, :awaiting_delete_action, :delete_action_mode, :delete_action_source,
@@ -655,13 +693,25 @@ class BotApi:
 
     def answer_callback_query(self, callback_query_id: str, text: str = ""):
         payload = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text
         return self.request("answerCallbackQuery", payload)
 
     def edit_message_text(self, chat_id: int, message_id: int, text: str, reply_markup: Optional[dict] = None):
         payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
         if reply_markup is not None:
             payload["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
-        return self.request("editMessageText", payload)
+        try:
+            return self.request("editMessageText", payload)
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="ignore")
+            except Exception:
+                body = ""
+            if exc.code == 400 and "message is not modified" in body.lower():
+                return None
+            raise RuntimeError(f"Telegram API HTTP {exc.code}: {body or exc}") from exc
 
     def send_photo(
         self,
@@ -887,8 +937,16 @@ class QuizBot:
 
     # --- Reminders (admin-controlled) ---
 
+    def _now_kyiv(self) -> datetime.datetime:
+        if ZoneInfo is not None:
+            try:
+                return datetime.datetime.now(ZoneInfo("Europe/Kyiv"))
+            except Exception:
+                pass
+        return datetime.datetime.now()
+
     def _local_date_key(self) -> str:
-        return datetime.datetime.now().date().isoformat()
+        return self._now_kyiv().date().isoformat()
 
     def _normalize_hhmm(self, value: str) -> Optional[str]:
         cleaned = str(value).strip()
@@ -909,9 +967,11 @@ class QuizBot:
         if not norm:
             return False
 
-        now = datetime.datetime.now()
-        now_hhmm = f"{now.hour:02d}:{now.minute:02d}"
-        if now_hhmm != norm:
+        now = self._now_kyiv()
+        hh, mm = map(int, norm.split(":"))
+        now_minutes = now.hour * 60 + now.minute
+        target_minutes = hh * 60 + mm
+        if not (0 <= (now_minutes - target_minutes) <= 5):
             return False
 
         last_sent_date = self.reminder_last_sent_by_time.get(norm)
@@ -969,6 +1029,8 @@ class QuizBot:
 
         for user_id_int, chat_id_int in recipients:
             user_id_str = str(user_id_int)
+            if user_id_str in old_disabled_user_ids:
+                continue
             try:
                 self.api.send_message(chat_id_int, text)
                 success_user_ids.add(user_id_str)
@@ -1245,20 +1307,25 @@ class QuizBot:
                         marker_count += 1
                         rid_to_marker[embed_rid] = marker_id
 
-                        media_path = f"word/{target}"
-                        if media_path in archive.namelist():
-                            img_bytes = archive.read(media_path)
-                        else:
-                            # Fallback: try "word/" + last two segments
-                            media_path = f"word/{target_name}"
-                            img_bytes = archive.read(media_path)
+                        archive_names = set(archive.namelist())
+                        clean_target = target.lstrip("/")
+                        media_candidates = [
+                            clean_target,
+                            f"word/{clean_target}",
+                            f"word/media/{target_name}",
+                            f"word/{target_name}",
+                        ]
+                        media_path = next((cand for cand in media_candidates if cand in archive_names), None)
+                        if media_path is None:
+                            continue
+                        img_bytes = archive.read(media_path)
 
                         saved_path = images_dir / f"img_{marker_id}{ext}"
                         saved_path.write_bytes(img_bytes)
 
                         images_by_marker[marker_id] = {
-                            # Store path relative to DATA_DIR for portability
-                            "path": str(saved_path.relative_to(DATA_DIR)),
+                            # Store path relative to DATA_DIR in POSIX format for portability
+                            "path": saved_path.relative_to(DATA_DIR).as_posix(),
                             "position": "top",
                             "caption": None,
                         }
@@ -1313,14 +1380,15 @@ class QuizBot:
             if not matches:
                 return []
 
-            alphabet = "abcdefghijklmnopqrstuvwxyzабвгґдеєжзиіїйклмнопрстуфхцчшщьюя"
+            alphabet = "abcdefghijklmnopqrstuvwxyzабвгдеєжзиіїйклмнопрстуфхцчшщьюя"
             mapped: Dict[int, int] = {}
             for left_raw, right_raw in matches:
                 left = int(left_raw) - 1
                 if right_raw.isdigit():
                     right = int(right_raw) - 1
                 else:
-                    right = alphabet.find(right_raw)
+                    normalized_letter = "г" if right_raw == "ґ" else right_raw
+                    right = alphabet.find(normalized_letter)
                     if right >= 26:
                         right -= 26
                 if left >= 0 and right >= 0:
@@ -1386,28 +1454,11 @@ class QuizBot:
             line_images = []
             if images_by_marker and "[[IMG" in line:
                 marker_ids = [int(x) for x in re.findall(r"\[\[IMG(\d+)\]\]", line)]
-                
-                try:
-                    with open(DATA_DIR / "debug_import.log", "a", encoding="utf-8") as f:
-                        f.write(f"\n--- LOOKUP DEBUG ---\n")
-                        f.write(f"Original line: {line}\n")
-                        f.write(f"Extracted marker_ids: {marker_ids}\n")
-                        f.write(f"images_by_marker keys: {[(type(k), k) for k in images_by_marker.keys()]}\n")
-                except Exception:
-                    pass
-
                 line = re.sub(r"\[\[IMG\d+\]\]", "", line).strip()
 
                 for marker_id in marker_ids:
                     # Support lookup by both int and string key for safety
                     new_img = images_by_marker.get(marker_id) or images_by_marker.get(str(marker_id))
-                    
-                    try:
-                        with open(DATA_DIR / "debug_import.log", "a", encoding="utf-8") as f:
-                            f.write(f"Looking up {marker_id}: found={new_img is not None}\n")
-                    except Exception:
-                        pass
-                        
                     if isinstance(new_img, dict):
                         line_images.append(new_img)
 
@@ -1547,28 +1598,7 @@ class QuizBot:
     # It was previously missing or incorrectly defined, leading to AttributeError.
     def _load_questions_from_uploaded_docx(self, path: Path, topic_id: str = "") -> List[Question]:
         extracted_text, images_by_marker = self._extract_docx_text_with_images(path)
-        debug_log = DATA_DIR / "debug_import.log"
-        try:
-            with open(debug_log, "w", encoding="utf-8") as f:
-                f.write(f"=== SHA256 PREFIX ===\n{hashlib.sha256(path.read_bytes()).hexdigest()[:16]}\n\n")
-                f.write("=== IMAGES BY MARKER ===\n")
-                f.write(json.dumps(images_by_marker, indent=2, ensure_ascii=False) + "\n\n")
-                f.write("=== EXTRACTED TEXT ===\n")
-                f.write(extracted_text + "\n")
-        except Exception as e:
-            print(f"Failed to write debug log: {e}")
-        
-        parsed = self._parse_docx_questions(extracted_text, topic_id=topic_id, images_by_marker=images_by_marker)
-        
-        try:
-            with open(debug_log, "a", encoding="utf-8") as f:
-                f.write("\n=== PARSED QUESTIONS ===\n")
-                for q in parsed:
-                    f.write(f"ID: {q.id}, Q: {q.question[:40]}, Image: {q.image}\n")
-        except Exception as e:
-            print(f"Failed to append debug log: {e}")
-            
-        return parsed
+        return self._parse_docx_questions(extracted_text, topic_id=topic_id, images_by_marker=images_by_marker)
 
     def _save_imported_questions(self, imported: List[Question]) -> Tuple[int, int]:
         existing_ids = {question.id for question in self.questions}
@@ -1765,7 +1795,7 @@ class QuizBot:
         except Exception:
             pass
 
-    def _persist_students(self):
+    def _persist_students(self, only_user_id: Optional[int] = None):
         payload = {}
         for key, state in self.students.items():
             # Tombstone placeholder: don't persist deleted records.
@@ -1783,6 +1813,11 @@ class QuizBot:
                 "total_attempts": state.total_attempts,
             }
         self.students_store.save(payload)
+        if only_user_id is not None:
+            target_state = self.students.get(str(only_user_id))
+            if target_state is not None and target_state.status != "deleted":
+                self.sessions_store.save_student(target_state)
+            return
         for state in self.students.values():
             if state.status == "deleted":
                 continue
@@ -1827,12 +1862,12 @@ class QuizBot:
                 self.deleted_student_keys.remove(key)
                 self._persist_state()
             else:
-                # Use a non-empty label so admin lists/cards don't show "Р±РµР· С–РјРµРЅС–".
+                # Use a non-empty label so admin lists/cards don't show "без імені".
                 return StudentState(
                     user_id=user_id,
                     chat_id=chat_id,
                     status="deleted",
-                    full_name=f"РЈС‡РµРЅСЊ {user_id}",
+                    full_name=f"Учень {user_id}",
                 )
 
         if key not in self.students:
@@ -2063,7 +2098,7 @@ class QuizBot:
             if isinstance(getattr(q, "image", None), dict):
                 path = q.image.get("path")
                 if path and path not in remaining_image_paths:
-                    full_path = DATA_DIR / path
+                    full_path = DATA_DIR / str(path).replace("\\", "/")
                     try:
                         if full_path.exists():
                             full_path.unlink()
@@ -2294,7 +2329,7 @@ class QuizBot:
         student.shuffled_options = []
         student.shuffled_matching_left = []
         student.shuffled_matching_right = []
-        self._persist_students()
+        self._persist_students(only_user_id=student.user_id)
         self.api.send_message(student.chat_id, "⏰ Час тесту вийшов. Тест завершено.", reply_markup=self._build_post_test_keyboard())
 
     def _handle_start(self, message: dict):
@@ -2304,8 +2339,14 @@ class QuizBot:
 
         # remove tombstone on /start and switch deleted->new
         key = self._student_key(user_id)
+        state_dirty = False
         if key in getattr(self, "deleted_student_keys", set()):
             self.deleted_student_keys.remove(key)
+            state_dirty = True
+        if key in getattr(self, "reminder_disabled_student_keys", set()):
+            self.reminder_disabled_student_keys.remove(key)
+            state_dirty = True
+        if state_dirty:
             self._persist_state()
 
         student = self._get_student(user_id, chat["id"])
@@ -2476,10 +2517,11 @@ class QuizBot:
                 target_student.first_name = cleaned
                 target_student.full_name = f"{target_student.last_name} {target_student.first_name}".strip()
 
-                # Auto-approval: if student was still onboarding step 2 (awaiting_name),
-                # promote them to approved immediately after admin enters PІБ.
-                target_student.status = "approved"
-                target_student.awaiting_name = False
+                # Auto-approval: only promote students who are still onboarding,
+                # never unblock a blocked student or resurrect a deleted one.
+                if target_student.status in {"new", "awaiting_name", "pending_approval"}:
+                    target_student.status = "approved"
+                    target_student.awaiting_name = False
 
                 student.awaiting_admin_edit_first_name = False
                 student.admin_edit_target_user_id = None
@@ -2517,7 +2559,7 @@ class QuizBot:
             student.awaiting_name = False
             if user_id_int is not None and user_id_int in self.admin_user_ids:
                 student.status = "approved"
-                msg = "Дані отримано. Ти маєш адмін-доступ." if student.user_id in self.admin_user_ids else "Твої дані схвалено.Доступ відкрито."
+                msg = "Дані отримано. Ти маєш адмін-доступ." if student.user_id in self.admin_user_ids else "Твої дані схвалено. Доступ відкрито."
                 self.api.send_message(chat["id"], msg, reply_markup=self._build_back_to_main_keyboard())
             else:
                 student.status = "pending_approval"
@@ -2540,7 +2582,7 @@ class QuizBot:
                 self.api.send_message(chat["id"], "Питання не знайдено.")
                 return
             if question.type == "matching":
-                self._grade_matching_question(student, self._parse_matching_answer(text))
+                self._grade_matching_text_input(student, text)
             else:
                 self.api.send_message(chat["id"], "Для відповіді користуйся кнопками.")
             return
@@ -2635,17 +2677,20 @@ class QuizBot:
         limit = max(1, int(limit))
         page = max(0, int(page))
 
-        def score_emoji(score_value: int) -> str:
-            if int(score_value) >= 7:
+        def score_emoji_ratio(ratio: float) -> str:
+            if ratio >= 0.7:
                 return "🟢"
-            if 4 <= int(score_value) <= 6:
+            if ratio >= 0.4:
                 return "🟡"
             return "🔴"
 
-        def score_percent(score_value: int) -> int:
-            # score is number correct out of DEFAULT_TEST_LENGTH (usually 10)
-            denom = max(1, DEFAULT_TEST_LENGTH)
-            return int(round((float(score_value) / float(denom)) * 100.0))
+        def row_questions_count(row) -> int:
+            if len(row) > 8 and row[8]:
+                try:
+                    return max(1, int(row[8]))
+                except (TypeError, ValueError):
+                    pass
+            return max(1, DEFAULT_TEST_LENGTH)
 
         if target_user_id is None:
             all_rows = self.results_store.list_results()
@@ -2659,26 +2704,30 @@ class QuizBot:
 
             # ---- Aggregate topics globally ----
             topic_aggs: Dict[str, Dict[str, float]] = {}
-            for _rid, _uid, _full_name, score, _attempts, topic_id, topic_name, _created_at in all_rows:
+            for row in all_rows:
+                _rid, _uid, _full_name, score, _attempts, topic_id, topic_name, _created_at = row[:8]
+                q_cnt = row_questions_count(row)
                 tid = topic_id or ""
                 if not tid:
                     continue
                 key = tid
                 if key not in topic_aggs:
-                    topic_aggs[key] = {"sum": 0.0, "count": 0.0}
+                    topic_aggs[key] = {"sum": 0.0, "sum_q": 0.0, "count": 0.0}
                 topic_aggs[key]["sum"] += float(score)
+                topic_aggs[key]["sum_q"] += float(q_cnt)
                 topic_aggs[key]["count"] += 1.0
 
-            topic_list: List[Tuple[str, str, float, int]] = []
+            topic_list: List[Tuple[str, str, float, float, int]] = []
             for tid, agg in topic_aggs.items():
                 count = int(agg["count"])
                 if count <= 0:
                     continue
                 avg = float(agg["sum"]) / float(count)
+                ratio = float(agg["sum"]) / float(max(1.0, agg["sum_q"]))
                 label = (self._topic_name(tid) if tid else "—")
-                topic_list.append((tid, label, avg, count))
+                topic_list.append((tid, label, avg, ratio, count))
 
-            topic_list.sort(key=lambda x: (x[2], -x[3], x[1].lower()))  # weak -> strong
+            topic_list.sort(key=lambda x: (x[3], -x[4], x[1].lower()))  # weak -> strong
             total_topics = len(topic_list)
             page_count = (total_topics + limit - 1) // limit
             page = min(page, max(0, page_count - 1))
@@ -2689,7 +2738,9 @@ class QuizBot:
             # group by user_id across all_rows
             student_aggs: Dict[int, Dict[str, float]] = {}
             student_names: Dict[int, str] = {}
-            for _rid, uid, full_name, score, _attempts, _topic_id, _topic_name, _created_at in all_rows:
+            for row in all_rows:
+                _rid, uid, full_name, score, _attempts, _topic_id, _topic_name, _created_at = row[:8]
+                q_cnt = row_questions_count(row)
                 uid_int = int(uid)
                 # If admin deleted this student (tombstone), don't include it in ranking lists.
                 if str(uid_int) in getattr(self, "deleted_student_keys", set()):
@@ -2697,23 +2748,21 @@ class QuizBot:
 
                 student_names[uid_int] = full_name or student_names.get(uid_int, "") or str(uid_int)
                 if uid_int not in student_aggs:
-                    student_aggs[uid_int] = {"sum": 0.0, "count": 0.0}
+                    student_aggs[uid_int] = {"sum": 0.0, "sum_q": 0.0, "count": 0.0}
                 student_aggs[uid_int]["sum"] += float(score)
+                student_aggs[uid_int]["sum_q"] += float(q_cnt)
                 student_aggs[uid_int]["count"] += 1.0
 
-            students_list: List[Tuple[int, str, float, int]] = []
+            students_list: List[Tuple[int, str, float, float, int]] = []
             for uid, agg in student_aggs.items():
                 cnt = int(agg["count"])
                 if cnt <= 0:
                     continue
                 avg = float(agg["sum"]) / float(cnt)
-                students_list.append((uid, student_names.get(uid, f"Учень {uid}"), avg, cnt))
+                ratio = float(agg["sum"]) / float(max(1.0, agg["sum_q"]))
+                students_list.append((uid, student_names.get(uid, f"Учень {uid}"), avg, ratio, cnt))
 
-            # weak students -> low avg first
-            # "weak students" = ті, хто:
-            # 1) не проходив тести (tests_count = 0)
-            # 2) або має дуже низький avg (avg <= 3/10)
-            # Візуально це відповідає легенді 🔴, а не "топ-10 найнижчих серед тих, хто має результати".
+            # weak students -> low accuracy first
             approved_students = [
                 s
                 for s in self.students.values()
@@ -2731,76 +2780,72 @@ class QuizBot:
             }
 
             passed_ids = {t[0] for t in students_list}
-            ordered_students = sorted(students_list, key=lambda x: (x[2], -x[3], x[1].lower()))
+            ordered_students = sorted(students_list, key=lambda x: (x[3], -x[4], x[1].lower()))
 
-            not_passed_students: List[Tuple[int, str, float, int]] = []
+            not_passed_students: List[Tuple[int, str, float, float, int]] = []
             for uid in approved_student_ids:
                 if uid not in passed_ids:
-                    not_passed_students.append((uid, student_name_map.get(uid, f"Учень {uid}"), 0.0, 0))
+                    not_passed_students.append((uid, student_name_map.get(uid, f"Учень {uid}"), 0.0, 0.0, 0))
 
-            low_students = [t for t in ordered_students if t[2] < 4.0]
+            low_students = [t for t in ordered_students if t[3] < 0.4]
 
             weak_students = (not_passed_students + low_students)[:10]
 
-
-            legend = "🟢 7-10/10 — добре; 🟡 4-7/10 — середній рівень; 🔴 avg<4/10 — потрібно підтягнути. Також показані ті, хто НЕ проходив тести."
+            legend = "🟢 70–100% — добре; 🟡 40–69% — середній рівень; 🔴 <40% — потрібно підтягнути. Також показані ті, хто НЕ проходив тести."
             # counts for "учнів у групах"
             total_users_in_results = len(student_aggs)
             lines = [
                 f"📊 Аналіз результатів: лідери та підтримка",
                 legend,
                 "",
-                f"👥 Показано: ? / {total_users_in_results} (учні з results.db)",
+                f"👥 З результатами: {total_users_in_results} | У групах показано: ?",
                 "",
                 f"📖 Найслабші теми (сторінка {page+1}/{page_count})",
             ]
             if not shown_topics:
                 lines.append("—")
-            for idx, (_tid, label, avg, cnt) in enumerate(shown_topics, start=1 + start):
-                avg_int = int(round(avg))
-                emoji = score_emoji(avg_int)
-                lines.append(f"{idx}) {label} — {avg:.1f}/{DEFAULT_TEST_LENGTH} {emoji} (спроб: {cnt})")
+            for idx, (_tid, label, avg, ratio, cnt) in enumerate(shown_topics, start=1 + start):
+                emoji = score_emoji_ratio(ratio)
+                acc = int(round(ratio * 100.0))
+                lines.append(f"{idx}) {label} — {avg:.1f} ({acc}%) {emoji} (спроб: {cnt})")
 
             lines.append("")
             # 3 groups: leaders -> mid -> help-needed (each up to 10 rows)
-            leaders_students = [t for t in ordered_students if t[2] >= 7.0]
-            leaders_students = sorted(leaders_students, key=lambda x: (-x[2], -x[3], x[1].lower()))[:10]
+            leaders_students = [t for t in ordered_students if t[3] >= 0.7]
+            leaders_students = sorted(leaders_students, key=lambda x: (-x[3], -x[4], x[1].lower()))[:10]
 
-            mid_students = [t for t in ordered_students if 4.0 <= t[2] < 7.0]
-            mid_students = sorted(mid_students, key=lambda x: (-x[2], -x[3], x[1].lower()))[:10]
+            mid_students = [t for t in ordered_students if 0.4 <= t[3] < 0.7]
+            mid_students = sorted(mid_students, key=lambda x: (-x[3], -x[4], x[1].lower()))[:10]
 
             help_students = weak_students[:10]
 
-            # fill in "Показано" line (leaders/mid/help must exist first)
+            # fill in summary line (leaders/mid/help must exist first)
             shown_in_groups = len(leaders_students) + len(mid_students) + len(help_students)
             for i, line in enumerate(lines):
-                if line.startswith("👥 Показано:"):
-                    lines[i] = f"👥 Показано: {shown_in_groups} / {total_users_in_results} (учні з results.db)"
+                if line.startswith("👥 З результатами:"):
+                    lines[i] = f"👥 З результатами: {total_users_in_results} | У групах показано: {shown_in_groups}"
                     break
 
             lines.append("🏆 Лідери")
-            for rank, (uid, nm, avg, cnt) in enumerate(leaders_students, start=1):
-                avg_int = int(round(avg))
-                emoji = score_emoji(avg_int)
-                acc = score_percent(avg_int)
-                lines.append(f"{rank}) {nm} — {avg:.1f}/{DEFAULT_TEST_LENGTH} {emoji} — 🎯{acc}% (тести: {cnt})")
+            for rank, (uid, nm, avg, ratio, cnt) in enumerate(leaders_students, start=1):
+                emoji = score_emoji_ratio(ratio)
+                acc = int(round(ratio * 100.0))
+                lines.append(f"{rank}) {nm} — {avg:.1f} {emoji} — 🎯{acc}% (тести: {cnt})")
 
             lines.append("")
             if mid_students:
                 lines.append("🟡 Середній рівень")
-            for rank, (uid, nm, avg, cnt) in enumerate(mid_students, start=1):
-                avg_int = int(round(avg))
-                emoji = score_emoji(avg_int)
-                acc = score_percent(avg_int)
-                lines.append(f"{rank}) {nm} — {avg:.1f}/{DEFAULT_TEST_LENGTH} {emoji} — 🎯{acc}% (тести: {cnt})")
+            for rank, (uid, nm, avg, ratio, cnt) in enumerate(mid_students, start=1):
+                emoji = score_emoji_ratio(ratio)
+                acc = int(round(ratio * 100.0))
+                lines.append(f"{rank}) {nm} — {avg:.1f} {emoji} — 🎯{acc}% (тести: {cnt})")
 
             lines.append("")
             lines.append("👥 Учні, яким потрібна допомога")
-            for rank, (uid, nm, avg, cnt) in enumerate(help_students, start=1):
-                avg_int = int(round(avg))
-                emoji = score_emoji(avg_int)
-                acc = score_percent(avg_int)
-                lines.append(f"{rank}) {nm} — {avg:.1f}/{DEFAULT_TEST_LENGTH} {emoji} — 🎯{acc}% (тести: {cnt})")
+            for rank, (uid, nm, avg, ratio, cnt) in enumerate(help_students, start=1):
+                emoji = score_emoji_ratio(ratio)
+                acc = int(round(ratio * 100.0))
+                lines.append(f"{rank}) {nm} — {avg:.1f} {emoji} — 🎯{acc}% (тести: {cnt})")
 
             # pagination buttons for global topics
             inline_keyboard = []
@@ -2841,13 +2886,16 @@ class QuizBot:
         shown = rows[start : start + limit]
 
         lines = [f"📊 Останні результати: {full_name} (сторінка {page+1}/{page_count})"]
-        for _result_id, _uid, _nm, score, _attempts, topic_id, topic_name, created_at in shown:
+        for row in shown:
+            _result_id, _uid, _nm, score, _attempts, topic_id, topic_name, created_at = row[:8]
+            q_cnt = row_questions_count(row)
             score_int = int(score)
-            emoji = score_emoji(score_int)
-            percent = score_percent(score_int)
+            ratio = float(score_int) / float(q_cnt)
+            emoji = score_emoji_ratio(ratio)
+            percent = int(round(ratio * 100.0))
             date_short = str(created_at)[:10].replace("-", ".") if created_at else "—"
             t_label = topic_name or self._topic_name(topic_id)
-            lines.append(f"{emoji} {date_short} — {t_label} — {score_int}/{DEFAULT_TEST_LENGTH} ({percent}%)")
+            lines.append(f"{emoji} {date_short} — {t_label} — {score_int}/{q_cnt} ({percent}%)")
 
         inline_keyboard = []
         nav = []
@@ -2918,7 +2966,8 @@ class QuizBot:
         used_ids: List[str] = []
         accuracy = self.results_store.topic_accuracy(student.user_id)
         bias_topics = sorted(topic_ids, key=lambda tid: accuracy.get(tid, 0.0))
-        for _ in range(DEFAULT_TEST_LENGTH):
+        test_length = min(DEFAULT_TEST_LENGTH, len(available))
+        for _ in range(test_length):
             question = self._choose_question(bias_topics, used_ids)
             if not question:
                 break
@@ -2929,7 +2978,7 @@ class QuizBot:
             return
         student.current_index = 0
         student.current_question_id = student.current_test[0]
-        self._persist_students()
+        self._persist_students(only_user_id=student.user_id)
         self._send_current_question(student)
 
     def _send_current_question(self, student: StudentState):
@@ -2952,8 +3001,8 @@ class QuizBot:
             raw_path = image_meta.get("path")
             photo_caption = image_meta.get("caption")
             if raw_path:
-                # Resolve path relative to DATA_DIR
-                photo_path = DATA_DIR / raw_path
+                # Resolve path relative to DATA_DIR (normalize Windows separators for Linux)
+                photo_path = DATA_DIR / str(raw_path).replace("\\", "/")
                 if not photo_path.exists():
                     photo_path = None
 
@@ -3007,7 +3056,7 @@ class QuizBot:
             )
             if isinstance(sent_message, dict) and "message_id" in sent_message:
                 student.current_question_message_id = sent_message["message_id"]
-                self._persist_students()
+                self._persist_students(only_user_id=student.user_id)
 
             if photo_position != "top" and photo_path:
                 try:
@@ -3061,7 +3110,7 @@ class QuizBot:
 
         if isinstance(sent_message, dict) and "message_id" in sent_message:
             student.current_question_message_id = sent_message["message_id"]
-            self._persist_students()
+            self._persist_students(only_user_id=student.user_id)
 
         # Render "below" images for single/multi (matching already returns earlier).
         if photo_position != "top" and photo_path:
@@ -3076,7 +3125,7 @@ class QuizBot:
     def _parse_matching_answer(self, text: str) -> List[Tuple[int, int]]:
         pairs = []
         normalized = text.lower().replace(";", ",").replace(" ", "")
-        alphabet = "abcdefghijklmnopqrstuvwxyzабвгґдеєжзиіїйклмнопрстуфхцчшщьюя"
+        alphabet = "abcdefghijklmnopqrstuvwxyzабвгдеєжзиіїйклмнопрстуфхцчшщьюя"
         for chunk in normalized.split(","):
             match = re.match(r"^(\d+)([a-zа-яіїєґ])$", chunk)
             if not match:
@@ -3088,13 +3137,25 @@ class QuizBot:
             if right_raw.isdigit():
                 right = int(right_raw)
             else:
-                right = alphabet.find(right_raw)
+                normalized_letter = "г" if right_raw == "ґ" else right_raw
+                right = alphabet.find(normalized_letter)
                 if right >= 26:
                     right -= 26
                 right += 1
             if left > 0 and right > 0:
                 pairs.append((left, right))
         return pairs
+
+    def _grade_matching_text_input(self, student: StudentState, text: str):
+        parsed = self._parse_matching_answer(text)
+        left_map = student.shuffled_matching_left or []
+        right_map = student.shuffled_matching_right or []
+        translated: List[Tuple[int, int]] = []
+        for left, right in parsed:
+            orig_left = (left_map[left - 1] + 1) if left_map and 1 <= left <= len(left_map) else left
+            orig_right = (right_map[right - 1] + 1) if right_map and 1 <= right <= len(right_map) else right
+            translated.append((orig_left, orig_right))
+        self._grade_matching_question(student, translated)
 
     def _canonical_key_for_question(self, question: Question) -> str:
         def norm(value: str) -> str:
@@ -3206,13 +3267,15 @@ class QuizBot:
             student.current_question_message_id = None
             student.current_test_topic_id = None
             student.current_test_score = 0
-            self._persist_students()
-            self.api.send_message(student.chat_id, f"Тест завершено. Твої бали: {student.score}", reply_markup=self._build_post_test_keyboard())
+            student.current_test_started_at = None
+            student.current_test_duration_seconds = None
+            self._persist_students(only_user_id=student.user_id)
+            total_questions = len(student.current_test) if isinstance(student.current_test, list) and student.current_test else DEFAULT_TEST_LENGTH
+            self.api.send_message(student.chat_id, f"Тест завершено. Твої бали: {student.score}/{total_questions}", reply_markup=self._build_post_test_keyboard())
             return
         student.current_question_id = student.current_test[student.current_index]
         student.current_question_message_id = None
-        self._persist_students()
-        time.sleep(1)
+        self._persist_students(only_user_id=student.user_id)
         self._send_current_question(student)
 
     def _handle_callback(self, callback_query: dict):
@@ -3229,11 +3292,11 @@ class QuizBot:
             try:
                 user_id_int = int(user["id"])
             except (TypeError, ValueError):
-                self.api.answer_callback_query(callback_query["id"], "РќРµРјР°С” РР”")
+                self.api.answer_callback_query(callback_query["id"], "Немає ID")
                 return
             is_admin = user_id_int in self.admin_user_ids
             if user_id_int not in self.admin_user_ids:
-                self.api.answer_callback_query(callback_query["id"], "Р СњР ВµР СР В°РЎвЂќ Р С—РЎР‚Р В°Р Р†")
+                self.api.answer_callback_query(callback_query["id"], "Немає прав")
                 return
             action = data.split(":", 1)[1].strip()
 
@@ -3248,8 +3311,8 @@ class QuizBot:
                     self.api.answer_callback_query(callback_query["id"], "Невірний ID учня")
                     return
 
-                target_student = self._get_student(target_id, chat_id)
-                if not target_student:
+                target_student = self.students.get(str(target_id))
+                if not target_student or target_student.status == "deleted":
                     self.api.answer_callback_query(callback_query["id"], "Учня не знайдено")
                     return
 
@@ -3277,7 +3340,7 @@ class QuizBot:
             # admin:results:user:<user_id>:page:<n> -> user results page n
             if action == "results":
                 self._send_results_report(chat_id, target_user_id=None, page=0)
-                self.api.answer_callback_query(callback_query["id"], "Р’С–РґРєСЂРёС‚Рѕ СЂРµР·СѓР»СЊС‚Р°С‚Рё")
+                self.api.answer_callback_query(callback_query["id"], "Відкрито результати")
                 return
 
             if action == "hardest":
@@ -3598,26 +3661,29 @@ class QuizBot:
                         self.api.send_message(chat_id, "Питання видалено.")
                         self._show_admin_topics_menu(chat_id)
                     self.api.answer_callback_query(callback_query["id"], "Питання видалено" if deleted else "Не знайдено")
-                # Safety: ensure Telegram always gets answerCallbackQuery for confirm_delete callbacks.
-                self.api.answer_callback_query(callback_query["id"], "")
+                    return
                 if mode == "topic_questions":
                     if not student.awaiting_delete_action or student.delete_action_mode != "topic_questions" or student.delete_action_source != target_id:
                         self.api.answer_callback_query(callback_query["id"], "Немає підтвердження")
                         return
                     resolved_topic_id = self._resolve_topic_id(target_id)
                     if not resolved_topic_id:
+                        student.awaiting_delete_action = False
+                        student.delete_action_mode = None
+                        student.delete_action_source = None
+                        self._persist_students(only_user_id=student.user_id)
                         self.api.answer_callback_query(callback_query["id"], "Не знайдено")
                         return
                     deleted = self._delete_topic_questions(resolved_topic_id)
                     topic = self._topic_by_id(resolved_topic_id)
+                    student.awaiting_delete_action = False
+                    student.delete_action_mode = None
+                    student.delete_action_source = None
+                    self._persist_students(only_user_id=student.user_id)
                     if topic:
                         self.api.send_message(chat_id, f"Усі питання теми «{topic.name}» видалено.")
                         self._show_admin_topics_menu(chat_id)
                     self.api.answer_callback_query(callback_query["id"], "Питання видалено" if deleted else "Немає питань")
-                    student.awaiting_delete_action = False
-                    student.delete_action_mode = None
-                    student.delete_action_source = None
-                    self._persist_students()
                     return
                 if not student.awaiting_delete_action:
                     self.api.answer_callback_query(callback_query["id"], "Немає підтвердження")
@@ -3692,23 +3758,34 @@ class QuizBot:
                     student.awaiting_delete_action = False
                     student.delete_action_mode = None
                     student.delete_action_source = None
-                    self._persist_students()
+                    self._persist_students(only_user_id=student.user_id)
                     return
 
+                self.api.answer_callback_query(callback_query["id"], "Немає підтвердження")
+                return
+
         if data == "main_menu":
+            if student.status != "approved" and user["id"] not in self.admin_user_ids:
+                self.api.send_message(chat_id, "Твої дані ще не схвалено адміністрацією.")
+                self.api.answer_callback_query(callback_query["id"], "Доступ не відкрито")
+                return
             # Leaving any import-related UI: clear stale DOCX import flags.
             student.awaiting_docx_import = False
             student.awaiting_docx_topic_id = None
-            self._persist_students()
+            self._persist_students(only_user_id=student.user_id)
 
             self._show_main_menu(chat_id, user["id"])
             self.api.answer_callback_query(callback_query["id"], "Відкрито меню")
             return
         if data == "back_to_topics":
+            if student.status != "approved" and user["id"] not in self.admin_user_ids:
+                self.api.send_message(chat_id, "Твої дані ще не схвалено адміністрацією.")
+                self.api.answer_callback_query(callback_query["id"], "Доступ не відкрито")
+                return
             # Leaving any import-related UI: clear stale DOCX import flags.
             student.awaiting_docx_import = False
             student.awaiting_docx_topic_id = None
-            self._persist_students()
+            self._persist_students(only_user_id=student.user_id)
 
             self.api.send_message(chat_id, "Оберіть тему:", reply_markup=self._build_topics_keyboard())
             self.api.answer_callback_query(callback_query["id"], "Відкрито список тем")
@@ -3833,7 +3910,7 @@ class QuizBot:
                     try:
                         self.api.send_message(
                             target_student.chat_id,
-                            "Твої дані схвалено.Доступ відкрито.",
+                            "Твої дані схвалено. Доступ відкрито.",
                             reply_markup=self._build_back_to_main_keyboard(),
                         )
                     except RuntimeError as exc:
@@ -3982,6 +4059,9 @@ class QuizBot:
                 target_id_int = int(target_id)
             except (TypeError, ValueError):
                 target_id_int = None
+            if target_id_int is not None and target_id_int in self.admin_user_ids:
+                self.api.answer_callback_query(callback_query["id"], "Не можна видалити адміністратора")
+                return
 
             self.api.send_message(
                 chat_id,
@@ -3996,37 +4076,6 @@ class QuizBot:
             self.api.answer_callback_query(callback_query["id"], "")
             return
 
-        if data.startswith("admin:confirm_delete:student:"):
-            if user["id"] not in self.admin_user_ids:
-                self.api.answer_callback_query(callback_query["id"], "Немає прав")
-                return
-
-            target_id_raw = data.split(":", 3)[3]
-            try:
-                target_id = str(int(target_id_raw))
-                target_id_int = int(target_id)
-            except (TypeError, ValueError):
-                self.api.answer_callback_query(callback_query["id"], "Некоректний ID")
-                return
-
-            target_student = self.students.get(target_id)
-            if target_student and target_id in self.students:
-                # Soft-delete: keep record in-memory (and in students.json filtered by status),
-                # so admin IDs won't get recreated by _get_student() auto-approve logic.
-                self.deleted_student_keys.add(target_id)
-                self._persist_state()
-
-                target_student.status = "deleted"
-                target_student.full_name = target_student.full_name or f"Учень {target_student.user_id}"
-
-                # Cleanup external storage (so it won't come back after restart)
-                self.sessions_store.delete_student(target_id_int)
-                self.results_store.delete_student_history(target_id_int)
-
-                self._persist_students()
-                self.api.send_message(chat_id, "Учня видалено.", reply_markup=self._build_back_to_main_keyboard())
-                self.api.answer_callback_query(callback_query["id"], "Учня видалено")
-                return
         if data.startswith("answer:"):
             if not student.current_question_id:
                 self.api.answer_callback_query(callback_query["id"], "Немає активного питання")
@@ -4077,7 +4126,7 @@ class QuizBot:
                     self._grade_matching_question(student, pairs)
                     student.matching_pairs = {}
                     student.matching_selected_left = None
-                    self._persist_students()
+                    self._persist_students(only_user_id=student.user_id)
                     self.api.answer_callback_query(callback_query["id"], "Відповідь отримано")
                     return
 
@@ -4087,7 +4136,7 @@ class QuizBot:
                         return
                     student.matching_pairs = {}
                     student.matching_selected_left = None
-                    self._persist_students()
+                    self._persist_students(only_user_id=student.user_id)
 
                     self.api.edit_message_text(
                         chat_id,
@@ -4135,7 +4184,7 @@ class QuizBot:
                         return
                     if student.matching_selected_left == index:
                         student.matching_selected_left = None
-                        self._persist_students()
+                        self._persist_students(only_user_id=student.user_id)
                         pairs_text = ", ".join(
                             str(left + 1) + chr(ord("a") + right)
                             for left, right in sorted(student.matching_pairs.items())
@@ -4159,7 +4208,7 @@ class QuizBot:
 
                     else:
                         student.matching_selected_left = index
-                        self._persist_students()
+                        self._persist_students(only_user_id=student.user_id)
                         pairs_text = ", ".join(
                             str(left + 1) + chr(ord("a") + right)
                             for left, right in sorted(student.matching_pairs.items())
@@ -4178,7 +4227,7 @@ class QuizBot:
                                 compact_mode=compact_mode,
                             ),
                         )
-                        self.api.answer_callback_query(callback_query["id"], "Знято вибір")
+                        self.api.answer_callback_query(callback_query["id"], f"Обрано {index + 1}")
                         return
 
                 if side == "right":
@@ -4210,7 +4259,7 @@ class QuizBot:
 
                     student.matching_pairs[student.matching_selected_left] = index
                     student.matching_selected_left = None
-                    self._persist_students()
+                    self._persist_students(only_user_id=student.user_id)
 
                     all_paired = len(student.matching_pairs) >= left_count and left_count > 0
                     pairs_text = ", ".join(
@@ -4246,7 +4295,7 @@ class QuizBot:
                 if question.type == "multi":
                     self._grade_question(student, set(student.pending_multi_answers))
                     student.pending_multi_answers = []
-                    self._persist_students()
+                    self._persist_students(only_user_id=student.user_id)
                 self.api.answer_callback_query(callback_query["id"], "Відповідь отримано")
                 return
 
@@ -4261,7 +4310,7 @@ class QuizBot:
                     student.pending_multi_answers.remove(original_selected)
                 else:
                     student.pending_multi_answers.append(original_selected)
-                self._persist_students()
+                self._persist_students(only_user_id=student.user_id)
                 # Keep selection visible via highlighted buttons/checkboxes, not by re-rendering the selected text.
                 compact_mode = self._compact_mode_for_question(question)
                 shuffled_options = [question.options[i] for i in student.shuffled_options]
@@ -4315,11 +4364,20 @@ class QuizBot:
                 self.api.send_message(chat["id"], "Використання: /approve <user_id>")
                 return
             student = self.students.get(parts[1])
-            if not student:
+            if not student or student.status == "deleted":
                 self.api.send_message(chat["id"], "Учня не знайдено.")
                 return
             student.status = "approved"
             self._persist_students()
+            if getattr(student, "chat_id", None) is not None:
+                try:
+                    self.api.send_message(
+                        student.chat_id,
+                        "Твої дані схвалено. Доступ відкрито.",
+                        reply_markup=self._build_back_to_main_keyboard(),
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to notify approved student %s: %s", student.user_id, exc)
             self.api.send_message(chat["id"], f"Учню {student.full_name} надано доступ.")
         elif text.startswith("/results"):
             parts = text.split()
@@ -4444,13 +4502,22 @@ class QuizBot:
                 else:
                     self.api.send_message(message["chat"]["id"], "Твої дані ще не схвалено адміністрацією.")
                 return
-            if text.startswith("/students") or text.startswith("/approve") or text.startswith("/results") or text.startswith("/settime") or text.startswith("/admin") or text.startswith("/hardest"):
+            if (
+                text.startswith("/students")
+                or text.startswith("/approve")
+                or text.startswith("/results")
+                or text.startswith("/settime")
+                or text.startswith("/admin")
+                or text.startswith("/hardest")
+                or text.startswith("/reminders")
+                or text.startswith("/remindertimes")
+            ):
                 self._handle_admin_command(message)
                 return
             if student.current_question_id:
                 question = self._find_question(student.current_question_id)
                 if question and question.type == "matching":
-                    self._grade_matching_question(student, self._parse_matching_answer(text))
+                    self._grade_matching_text_input(student, text)
                 else:
                     self.api.send_message(message["chat"]["id"], "Для відповіді користуйся кнопками.")
                 return
@@ -4467,13 +4534,23 @@ class QuizBot:
                 self._check_and_send_reminders()
                 for update in updates:
                     offset = update["update_id"] + 1
-                    self.process_update(update)
+                    try:
+                        self.process_update(update)
+                    except Exception:
+                        logger.exception("Error processing update %s", update.get("update_id"))
             except urllib.error.HTTPError as exc:
                 if exc.code == 409:
-                    print("Telegram conflict: another bot instance is already running.")
+                    logger.warning("Telegram conflict: another bot instance is already running.")
+                else:
+                    logger.warning("Telegram HTTP error %s: %s", exc.code, exc)
                 self._check_and_send_reminders()
                 time.sleep(POLL_INTERVAL_SECONDS)
-            except (urllib.error.URLError, Exception):
+            except urllib.error.URLError as exc:
+                logger.warning("Telegram network error: %s", exc)
+                self._check_and_send_reminders()
+                time.sleep(POLL_INTERVAL_SECONDS)
+            except Exception:
+                logger.exception("Unexpected error in polling loop")
                 self._check_and_send_reminders()
                 time.sleep(POLL_INTERVAL_SECONDS)
 
@@ -4493,6 +4570,8 @@ def ensure_default_files():
 
 
 def main():
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     ensure_default_files()
     bot = QuizBot()
     bot.run()

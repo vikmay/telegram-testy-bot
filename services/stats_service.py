@@ -14,6 +14,11 @@ class StudentAnalytics:
     last_score: int
     avg_score: float
     topic_accuracy: Dict[str, float]  # topic_id -> accuracy [0..1]
+    best_questions_count: int = 10
+    last_questions_count: int = 10
+    best_percent: int = 0
+    last_percent: int = 0
+    avg_percent: int = 0
 
 
 class StatsService:
@@ -59,8 +64,13 @@ class StatsService:
 
         total_attempts = 0
         best_score = 0
+        best_questions_count = max(1, self._default_test_length)
+        best_percent = 0
         last_score = 0
+        last_questions_count = max(1, self._default_test_length)
+        last_percent = 0
         avg_score = 0.0
+        avg_percent = 0
 
         # results_store API (as implemented in bot.py)
         try:
@@ -79,19 +89,32 @@ class StatsService:
             rows = []
 
         if rows:
-            # Each row shape: (id, user_id, full_name, score, attempts, topic_id, topic_name, created_at)
+            # Each row shape: (id, user_id, full_name, score, attempts, topic_id, topic_name, created_at[, questions_count])
             scores: List[int] = []
-            for row in rows:
+            q_counts: List[int] = []
+            best_ratio = -1.0
+            for idx, row in enumerate(rows):
                 try:
-                    scores.append(int(row[3]))
+                    sc = int(row[3])
+                    qc = max(1, self._safe_int(row[8], self._default_test_length)) if len(row) > 8 else max(1, self._default_test_length)
                 except Exception:
                     continue
+                scores.append(sc)
+                q_counts.append(qc)
+                ratio = float(sc) / float(qc)
+                if idx == 0 or (ratio > best_ratio) or (ratio == best_ratio and sc > best_score):
+                    best_ratio = ratio
+                    best_score = sc
+                    best_questions_count = qc
+                    best_percent = int(round(ratio * 100))
+                if idx == 0:
+                    last_score = sc
+                    last_questions_count = qc
+                    last_percent = int(round(ratio * 100))
             if scores:
-                best_score = max(scores)
-                last_score = int(rows[0][3]) if len(rows[0]) > 3 else 0  # ORDER BY id DESC in bot.py
                 avg_score = float(sum(scores)) / float(len(scores))
+                avg_percent = int(round((float(sum(scores)) / float(max(1, sum(q_counts)))) * 100))
 
-        # best_score/avg_score are in "correct answers" units (0..default_test_length)
         # Keep topic_accuracy as returned (ratio 0..1)
         return StudentAnalytics(
             user_id=user_id,
@@ -102,9 +125,15 @@ class StatsService:
             last_score=last_score,
             avg_score=avg_score,
             topic_accuracy={str(k): float(v) for k, v in (topic_accuracy or {}).items()},
+            best_questions_count=best_questions_count,
+            last_questions_count=last_questions_count,
+            best_percent=best_percent,
+            last_percent=last_percent,
+            avg_percent=avg_percent,
         )
 
     def format_student_profile(self, analytics: StudentAnalytics | Dict[str, Any]) -> str:
+        default_q = max(1, self._default_test_length)
         if isinstance(analytics, dict):
             # tolerate old/partial shape
             user_id = self._safe_int(analytics.get("user_id", 0))
@@ -115,6 +144,20 @@ class StatsService:
             last_score = self._safe_int(analytics.get("last_score", 0))
             avg_score = float(analytics.get("avg_score", 0.0) or 0.0)
             topic_accuracy = {str(k): float(v) for k, v in (analytics.get("topic_accuracy", {}) or {}).items()}
+            best_questions_count = max(1, self._safe_int(analytics.get("best_questions_count", default_q), default_q))
+            last_questions_count = max(1, self._safe_int(analytics.get("last_questions_count", default_q), default_q))
+            percent_best = self._safe_int(
+                analytics.get("best_percent"),
+                int(round((best_score / best_questions_count) * 100)),
+            ) if "best_percent" in analytics else int(round((best_score / best_questions_count) * 100))
+            percent_last = self._safe_int(
+                analytics.get("last_percent"),
+                int(round((last_score / last_questions_count) * 100)),
+            ) if "last_percent" in analytics else int(round((last_score / last_questions_count) * 100))
+            percent_avg = self._safe_int(
+                analytics.get("avg_percent"),
+                int(round((avg_score / default_q) * 100)) if avg_score else 0,
+            ) if "avg_percent" in analytics else (int(round((avg_score / default_q) * 100)) if avg_score else 0)
         else:
             user_id = analytics.user_id
             full_name = analytics.full_name
@@ -124,6 +167,11 @@ class StatsService:
             last_score = analytics.last_score
             avg_score = analytics.avg_score
             topic_accuracy = analytics.topic_accuracy
+            best_questions_count = max(1, analytics.best_questions_count)
+            last_questions_count = max(1, analytics.last_questions_count)
+            percent_best = analytics.best_percent
+            percent_last = analytics.last_percent
+            percent_avg = analytics.avg_percent
 
         # Topic stats: show top 3 accuracies (if any)
         topic_lines: List[str] = []
@@ -136,19 +184,15 @@ class StatsService:
         except Exception:
             topic_lines = []
 
-        percent_best = int(round((best_score / max(1, self._default_test_length)) * 100))
-        percent_last = int(round((last_score / max(1, self._default_test_length)) * 100))
-        percent_avg = int(round((avg_score / max(1, self._default_test_length)) * 100)) if avg_score else 0
-
         lines = [
             "📌 Карточка учня:",
             f"• Ім'я: {full_name}",
             f"• ID: {user_id}",
             f"• Статус: {status or '—'}",
             f"• Спроб: {total_attempts}",
-            f"• Найкраще: {best_score}/{self._default_test_length} ({percent_best}%)",
-            f"• Останній тест: {last_score}/{self._default_test_length} ({percent_last}%)",
-            f"• Середній: {avg_score:.1f}/{self._default_test_length} ({percent_avg}%)",
+            f"• Найкраще: {best_score}/{best_questions_count} ({percent_best}%)",
+            f"• Останній тест: {last_score}/{last_questions_count} ({percent_last}%)",
+            f"• Середній: {avg_score:.1f}/{default_q} ({percent_avg}%)",
         ]
 
         if topic_lines:
@@ -168,14 +212,19 @@ class StatsService:
         except Exception:
             students = []
 
+        analytics_by_uid: Dict[int, Optional[StudentAnalytics]] = {}
+        for student in students:
+            user_id = self._safe_int(getattr(student, "user_id", 0))
+            if user_id not in analytics_by_uid:
+                try:
+                    analytics_by_uid[user_id] = self.compute_student_analytics(user_id=user_id)
+                except Exception:
+                    analytics_by_uid[user_id] = None
+
         def score_key(student: Any) -> float:
             user_id = self._safe_int(getattr(student, "user_id", 0))
-            try:
-                # Prefer avg score for ranking
-                analytics = self.compute_student_analytics(user_id=user_id)
-                return float(analytics.avg_score)
-            except Exception:
-                return 0.0
+            analytics = analytics_by_uid.get(user_id)
+            return float(analytics.avg_score) if analytics is not None else 0.0
 
         try:
             students_sorted = sorted(students, key=score_key, reverse=True)
@@ -202,15 +251,9 @@ class StatsService:
                 "📝"
             )
 
-            total_tests = 0
-            avg_score = 0.0
-            try:
-                total_tests = int(self._results_store.user_result_count(user_id))
-                analytics = self.compute_student_analytics(user_id=user_id)
-                avg_score = float(analytics.avg_score)
-            except Exception:
-                total_tests = 0
-                avg_score = 0.0
+            analytics = analytics_by_uid.get(user_id)
+            total_tests = int(analytics.total_attempts) if analytics is not None else 0
+            avg_score = float(analytics.avg_score) if analytics is not None else 0.0
 
             label = f"{full_name} | 📚 {total_tests} | {status_icon} | 🏅 {avg_score:.1f}"
             keyboard_rows.append([{"text": label, "callback_data": f"student:view:{user_id}"}])

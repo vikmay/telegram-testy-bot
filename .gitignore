@@ -14,6 +14,8 @@ token.txt
 # Local data/state
 data/*.json
 data/*.db
+data/docx_images/
+data/debug_import.log
 
 # OS/editor
 .DS_Store

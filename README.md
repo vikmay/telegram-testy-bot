@@ -13,7 +13,6 @@ Telegram math quiz bot for **students** and **administrators**.
     - `single` (single choice)
     - `multi` (multiple choice)
     - `matching` (pair matching)
-    - `text` (free text)
 - Immediate feedback (right/wrong) and scoring
 
 ### Admin flow
@@ -77,7 +76,6 @@ Supported `type` values:
 - `single`
 - `multi`
 - `matching`
-- `text`
 
 **Notes**
 
@@ -92,7 +90,7 @@ The bot provides admin commands such as:
 - `/approve <user_id>` — approve a student
 - `/results` — view results
 - `/settime` — configure test duration / reminder-related settings
-- `/hardest` — show **top-20 hardest questions globally**  
+- `/hardest` — show **top-5 hardest questions globally**  
   (filters: ≥5 graded attempts per question; metric: **Точність %** = `correct_attempts / total_attempts * 100` (rounded to an integer percent); sorting: lowest accuracy first, then total attempts DESC)
 - `/admin` — admin help / menu
 
