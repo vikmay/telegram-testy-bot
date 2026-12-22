@@ -62,6 +62,7 @@ jobs:
                       git clean -fd \
                         -e venv \
                         -e ".env" \
+                        -e "token.txt" \
                         -e "*.db" \
                         -e "data"
 
